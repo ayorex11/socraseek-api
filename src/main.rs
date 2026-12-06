@@ -132,7 +132,12 @@ fn build_router(st: &AppState) -> Router {
         .allow_origin(origins)
         .allow_credentials(true)
         .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE, Method::OPTIONS])
-        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION, header::ACCEPT])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::ACCEPT,
+            HeaderName::from_static("x-device-fingerprint"),
+        ])
         .max_age(Duration::from_secs(600));
 
     let api = Router::new()
