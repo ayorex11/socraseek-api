@@ -56,3 +56,12 @@ pub async fn probe(
 ) -> AppResult<Json<ProbeResp>> {
     Ok(Json(service::probe(&st, &user, doc_id, card_id, req).await?))
 }
+
+pub async fn grade(
+    State(st): State<AppState>,
+    user: AuthUser,
+    Path(doc_id): Path<Uuid>,
+    Json(req): Json<AiGradeReq>,
+) -> AppResult<Json<AiGradeResp>> {
+    Ok(Json(service::ai_grade(&st, &user, doc_id, req).await?))
+}

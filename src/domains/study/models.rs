@@ -142,7 +142,7 @@ pub struct ReviewReq {
     pub grades: Vec<GradeItem>,
 }
 
-#[derive(Debug, Serialize, Default, Clone)]
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct TopicScore {
     pub topic: String,
     pub got: i32,
@@ -151,7 +151,7 @@ pub struct TopicScore {
     pub total: i32,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct TestResult {
     pub attempt_id: i64,
     pub got: i32,
@@ -271,4 +271,41 @@ mod tests {
         assert_eq!(percentage(10, 0, 10), 100);
         assert_eq!(percentage(0, 0, 0), 0);
     }
+}
+
+// ---------------------------------------------------------------- AI grading (paid)
+
+#[derive(Debug, Deserialize)]
+pub struct AnswerItem {
+    pub card_id: i64,
+    #[serde(default)]
+    pub answer: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AiGradeReq {
+    pub answers: Vec<AnswerItem>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AiItem {
+    pub card_id: i64,
+    pub verdict: Grade,
+    /// One or two sentences on what was right or wrong.
+    pub feedback: String,
+    /// What to add or polish; empty when the answer was complete.
+    pub improve: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AiGradeResp {
+    pub test: TestResult,
+    pub items: Vec<AiItem>,
+    pub summary: String,
+    /// True when this is the stored result of an identical earlier submission.
+    #[serde(default)]
+    pub cached: bool,
+    /// Gradings left in the current 24 hours.
+    #[serde(default)]
+    pub remaining_today: i64,
 }

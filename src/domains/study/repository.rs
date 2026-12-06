@@ -165,3 +165,46 @@ pub async fn replace_cards(conn: &mut PgConnection, doc_id: Uuid, cards: &[NewCa
     }
     Ok(())
 }
+
+/// (id, question, reference answer) for the given cards of one document.
+pub async fn cards_for_grading<'e>(ex: impl PgExecutor<'e>, doc_id: Uuid, ids: &[i64]) -> sqlx::Result<Vec<(i64, String, String)>> {
+    sqlx::query_as("SELECT id, question, answer FROM cards WHERE document_id = $1 AND id = ANY($2)")
+        .bind(doc_id)
+        .bind(ids)
+        .fetch_all(ex)
+        .await
+}
+
+pub async fn find_ai_grading<'e>(ex: impl PgExecutor<'e>, user_id: Uuid, hash: &str) -> sqlx::Result<Option<serde_json::Value>> {
+    let row: Option<(serde_json::Value,)> = sqlx::query_as("SELECT response FROM ai_gradings WHERE user_id = $1 AND input_hash = $2")
+        .bind(user_id)
+        .bind(hash)
+        .fetch_optional(ex)
+        .await?;
+    Ok(row.map(|r| r.0))
+}
+
+pub async fn ai_gradings_last_day<'e>(ex: impl PgExecutor<'e>, user_id: Uuid) -> sqlx::Result<i64> {
+    let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM ai_gradings WHERE user_id = $1 AND created_at > now() - interval '24 hours'")
+        .bind(user_id)
+        .fetch_one(ex)
+        .await?;
+    Ok(n)
+}
+
+pub async fn insert_ai_grading<'e>(
+    ex: impl PgExecutor<'e>,
+    user_id: Uuid,
+    doc_id: Uuid,
+    hash: &str,
+    response: &serde_json::Value,
+) -> sqlx::Result<()> {
+    sqlx::query("INSERT INTO ai_gradings (user_id, document_id, input_hash, response) VALUES ($1, $2, $3, $4) ON CONFLICT (user_id, input_hash) DO NOTHING")
+        .bind(user_id)
+        .bind(doc_id)
+        .bind(hash)
+        .bind(response)
+        .execute(ex)
+        .await?;
+    Ok(())
+}
