@@ -1,0 +1,53 @@
+# Render Blueprint: one free web service (API + background worker in a single process) and a
+# free Key Value (Redis-compatible) instance. Postgres is external (Neon), see docs/RENDER.md.
+# Not validated against Render here: if the Blueprint errors, create the two services in the
+# dashboard and copy the env vars below.
+services:
+  - type: web
+    name: socraseek-api
+    runtime: image
+    image:
+      url: ghcr.io/YOUR_GITHUB_USER/socraseek-api:latest
+    plan: free
+    region: frankfurt            # closest Render region to Lagos
+    healthCheckPath: /readyz
+    envVars:
+      - key: REDIS_URL
+        fromService: { type: keyvalue, name: socraseek-redis, property: connectionString }
+      - key: JWT_SECRET
+        generateValue: true
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: TRUSTED_PROXY_HOPS
+        value: "1"
+      # tuned for 512 MB RAM and free-tier API limits
+      - { key: WORKER_CONCURRENCY, value: "1" }
+      - { key: MAX_CONCURRENT_UPLOADS, value: "3" }
+      - { key: GEMINI_CONCURRENCY, value: "2" }
+      - { key: DB_MAX_CONNECTIONS, value: "5" }
+      # the free Key Value does not persist: re-enqueue unfinished documents when the service restarts
+      - { key: RECOVER_ON_BOOT, value: "true" }
+      - { key: RUST_LOG, value: "info" }
+      # secrets and per-environment values: fill these in the dashboard
+      - { key: DATABASE_URL, sync: false }
+      - { key: FRONTEND_URL, sync: false }
+      - { key: ALLOWED_ORIGINS, sync: false }
+      - { key: COOKIE_DOMAIN, sync: false }
+      - { key: S3_ENDPOINT, sync: false }
+      - { key: S3_BUCKET, sync: false }
+      - { key: S3_ACCESS_KEY, sync: false }
+      - { key: S3_SECRET_KEY, sync: false }
+      - { key: GEMINI_API_KEY, sync: false }
+      - { key: BACHS_API_KEY, sync: false }
+      - { key: BACHS_WEBHOOK_SECRET, sync: false }
+      - { key: BREVO_API_KEY, sync: false }
+      - { key: EMAIL_FROM, sync: false }
+      - { key: OCR_API_KEY, sync: false }
+      - { key: GOOGLE_CLIENT_ID, sync: false }
+
+  - type: keyvalue
+    name: socraseek-redis
+    plan: free
+    region: frankfurt
+    maxmemoryPolicy: noeviction   # a queue must never silently evict jobs
+    ipAllowList: []               # internal access only (the API service)

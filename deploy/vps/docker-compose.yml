@@ -1,0 +1,69 @@
+# Single-VPS deployment: Caddy (TLS) -> api (+ in-process workers) -> Postgres + Redis.
+# Only Caddy publishes ports; Postgres/Redis are not reachable from the internet.
+services:
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [api]
+
+  api:
+    build: ../..
+    restart: unless-stopped
+    command: ["all"]            # or run two services with "serve" and "worker" to scale separately
+    env_file: .env
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_started }
+      migrate: { condition: service_completed_successfully }
+    expose: ["8080"]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf \"GET /healthz HTTP/1.0\\r\\n\\r\\n\" >&3 && grep -q ok <&3'"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+
+  migrate:
+    build: ../..
+    command: ["migrate"]
+    env_file: .env
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: socraseek
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}   # must match DATABASE_URL
+      POSTGRES_DB: socraseek
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U socraseek"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    # Job queue lives here: keep AOF on so queued jobs survive a restart.
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes: [redisdata:/data]
+
+  backup:
+    image: postgres:16
+    restart: unless-stopped
+    depends_on: [postgres]
+    env_file: .env
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+    # Nightly dump -> local volume. Ship it off-box (e.g. rclone/aws s3 cp to R2) before relying on it.
+    entrypoint: ["/bin/sh", "-c", "while true; do pg_dump -h postgres -U socraseek socraseek | gzip > /backups/socraseek-$$(date +%F).sql.gz; find /backups -mtime +7 -delete; sleep 86400; done"]
+    volumes: [backups:/backups]
+
+volumes: { caddy_data: {}, caddy_config: {}, pgdata: {}, redisdata: {}, backups: {} }

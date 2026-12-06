@@ -1,0 +1,7 @@
+api.socraseek.com {
+	encode gzip
+	# Caddy sets X-Forwarded-For; the API trusts exactly one proxy hop (TRUSTED_PROXY_HOPS=1).
+	reverse_proxy api:8080 {
+		flush_interval -1   # do not buffer Server-Sent Events
+	}
+}
