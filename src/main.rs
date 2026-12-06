@@ -61,6 +61,12 @@ async fn main() -> Result<()> {
 
     let metrics_addr = cfg.metrics_addr;
     let st = AppState::init(cfg).await?;
+    // Apply any new migrations before serving, so a deploy can never run new code against an old
+    // schema. sqlx takes a Postgres advisory lock, so two instances starting together are safe.
+    if matches!(mode.as_str(), "serve" | "all") {
+        sqlx::migrate!("./migrations").run(&st.db).await.context("running migrations")?;
+        tracing::info!("migrations up to date");
+    }
     metrics_exporter_prometheus::PrometheusBuilder::new()
         .with_http_listener(metrics_addr)
         .install()
