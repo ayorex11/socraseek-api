@@ -36,6 +36,8 @@ pub struct Config {
 
     pub gemini_api_key: SecretString,
     pub gemini_model: String,
+    /// Optional second model used when the main one is overloaded or out of quota.
+    pub gemini_fallback_model: Option<String>,
     /// Overridable so integration tests can point at a mock server.
     pub gemini_base_url: String,
     pub ocr_api_key: Option<SecretString>,
@@ -137,6 +139,7 @@ impl Config {
 
             gemini_api_key: var("GEMINI_API_KEY")?.into(),
             gemini_model: var_or("GEMINI_MODEL", "gemini-2.5-flash"),
+            gemini_fallback_model: std::env::var("GEMINI_FALLBACK_MODEL").ok().filter(|v| !v.trim().is_empty()),
             gemini_base_url: var_or("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/models")
                 .trim_end_matches('/')
                 .to_string(),

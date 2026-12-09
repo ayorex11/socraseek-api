@@ -91,6 +91,7 @@ impl AppState {
             http.clone(),
             cfg.gemini_api_key.clone(),
             cfg.gemini_model.clone(),
+            cfg.gemini_fallback_model.clone(),
             cfg.gemini_base_url.clone(),
         );
         let mailer = Mailer::new(

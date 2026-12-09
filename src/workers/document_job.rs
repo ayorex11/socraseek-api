@@ -384,8 +384,23 @@ fn card_schema() -> serde_json::Value {
     })
 }
 
+/// One chunk, with its own patient retries. A rate-limit or overload spell on the model usually
+/// clears within a minute, so a chunk waits and tries again instead of sinking the whole document.
 async fn gen_chunk(g: &Gemini, chunk: &str, past: Option<&str>) -> Result<RawSet, LlmError> {
-    g.generate_json::<RawSet>(SYSTEM, &chunk_prompt(chunk, past), 8192, Some(card_schema())).await
+    let prompt = chunk_prompt(chunk, past);
+    let mut tries = 0u32;
+    loop {
+        match g.generate_json::<RawSet>(SYSTEM, &prompt, 8192, Some(card_schema())).await {
+            Ok(set) => return Ok(set),
+            Err(LlmError::Permanent(d)) if tries >= 1 => return Err(LlmError::Permanent(d)),
+            Err(e) if tries >= 2 => return Err(e),
+            Err(e) => {
+                tries += 1;
+                tracing::warn!(error = %e, tries, "chunk failed; retrying this chunk only");
+                tokio::time::sleep(Duration::from_secs(15 * tries as u64)).await;
+            }
+        }
+    }
 }
 
 async fn run(st: &AppState, doc: &JobDoc, started: Instant) -> Result<(), PipelineError> {
@@ -447,13 +462,33 @@ async fn run(st: &AppState, doc: &JobDoc, started: Instant) -> Result<(), Pipeli
         .collect();
     let mut stream = futures::stream::iter(futs).buffered(st.cfg.gemini_concurrency);
     let mut sets: Vec<RawSet> = Vec::with_capacity(n);
+    let mut failed = 0usize;
+    let mut last_err: Option<LlmError> = None;
     while let Some(res) = stream.next().await {
-        sets.push(res?);
-        let done = sets.len();
+        match res {
+            Ok(set) => sets.push(set),
+            Err(e) => {
+                // One bad section must not throw away the rest of a long document.
+                failed += 1;
+                tracing::warn!(doc_id = %doc.id, error = %e, failed, of = n, "chunk gave up");
+                last_err = Some(e);
+            }
+        }
+        let done = sets.len() + failed;
         let pct = 20 + (done * 65 / n) as i16;
         progress(st, doc, "generating", pct, Some(&format!("Writing questions ({done}/{n})…"))).await;
     }
     drop(stream);
+    if failed > 0 {
+        // Mostly failed: the model is struggling right now, so retry the whole job later.
+        if sets.is_empty() || failed * 2 > n {
+            return Err(last_err.map(PipelineError::from).unwrap_or_else(|| PipelineError::transient("most chunks failed")));
+        }
+        let msg = format!(
+            "Note: {failed} of {n} sections of your document could not be processed, so some topics may be missing."
+        );
+        note = Some(note.map(|x| format!("{x} {msg}")).unwrap_or(msg));
+    }
 
     let cards = build_cards(sets, &doc_title(st, doc.id).await, lim.cards);
     if cards.len() < MIN_CARDS {

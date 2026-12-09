@@ -30,6 +30,8 @@ pub struct Gemini {
     http: reqwest::Client,
     key: SecretString,
     model: String,
+    /// Tried when the main model keeps failing with overload/quota errors.
+    fallback: Option<String>,
     base: String,
     breaker: Arc<CircuitBreaker>,
 }
@@ -37,11 +39,12 @@ pub struct Gemini {
 const MAX_ATTEMPTS: u32 = 4;
 
 impl Gemini {
-    pub fn new(http: reqwest::Client, key: SecretString, model: String, base: String) -> Self {
+    pub fn new(http: reqwest::Client, key: SecretString, model: String, fallback: Option<String>, base: String) -> Self {
         Self {
             http,
             key,
             model,
+            fallback,
             base,
             breaker: Arc::new(CircuitBreaker::new(5, 30)),
         }
@@ -63,7 +66,17 @@ impl Gemini {
         }
         let mut last = String::new();
         for attempt in 0..3u32 {
-            let v = self.call(&self.model, &body).await?;
+            let v = match self.call(&self.model, &body, true).await {
+                Ok(v) => v,
+                Err(e @ (LlmError::Transient(_) | LlmError::CircuitOpen)) => match &self.fallback {
+                    Some(fb) if fb != &self.model => {
+                        tracing::warn!(error = %e, fallback = %fb, "main model unavailable; using fallback model");
+                        self.call(fb, &body, false).await?
+                    }
+                    _ => return Err(e),
+                },
+                Err(e) => return Err(e),
+            };
             let finish = v
                 .pointer("/candidates/0/finishReason")
                 .and_then(Value::as_str)
@@ -109,8 +122,8 @@ impl Gemini {
         })
     }
 
-    async fn call(&self, model: &str, body: &Value) -> Result<Value, LlmError> {
-        if !self.breaker.allow() {
+    async fn call(&self, model: &str, body: &Value, use_breaker: bool) -> Result<Value, LlmError> {
+        if use_breaker && !self.breaker.allow() {
             return Err(LlmError::CircuitOpen);
         }
         let url = format!("{}/{model}:generateContent", self.base);
@@ -133,7 +146,9 @@ impl Gemini {
 
             match resp {
                 Ok(r) if r.status().is_success() => {
-                    self.breaker.record_success();
+                    if use_breaker {
+                        self.breaker.record_success();
+                    }
                     return r
                         .json::<Value>()
                         .await
@@ -156,7 +171,9 @@ impl Gemini {
                 }
             }
         }
-        self.breaker.record_failure();
+        if use_breaker {
+            self.breaker.record_failure();
+        }
         Err(last.unwrap_or_else(|| LlmError::Transient("unknown".into())))
     }
 }
