@@ -268,6 +268,71 @@ fn split_chunks(text: &str, size: usize) -> Vec<String> {
     chunks
 }
 
+/// True for a section that is almost entirely front/back matter or course admin (contents pages,
+/// copyright, indexes, grading and credit-unit details). Cheap line statistics, no model call.
+fn has_filler_run(l: &str) -> bool {
+    let mut run = 0;
+    for c in l.chars() {
+        if matches!(c, '.' | '\u{2026}' | '\u{00b7}' | '\u{fffd}' | '_') {
+            run += 1;
+            if run >= 5 {
+                return true;
+            }
+        } else if c != ' ' || run == 0 {
+            run = 0;
+        }
+    }
+    false
+}
+
+fn is_boilerplate(chunk: &str) -> bool {
+    const ADMIN: [&str; 22] = [
+        "all rights reserved", "copyright", "isbn", "library of congress", "printed in", "table of contents",
+        "acknowledg", "about the author", "course outline", "course code", "course title", "credit unit",
+        "credit hour", "grading", "% of the total", "% of total", "continuous assessment", "attendance",
+        "office hours", "prerequisite", "marks distribution", "lecturer",
+    ];
+    let lines: Vec<&str> = chunk.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let n = lines.len();
+    if n < 8 {
+        return false;
+    }
+    let ends_with_page = |l: &str| l.chars().last().is_some_and(|c| c.is_ascii_digit());
+    let toc = lines
+        .iter()
+        .filter(|l| {
+            let low = l.to_lowercase();
+            // A run of dots/filler characters (extraction often turns dot leaders into odd symbols).
+            let leader = has_filler_run(l);
+            let heading_word = ["chapter ", "section ", "appendix", "part "].iter().any(|w| low.starts_with(w));
+            leader || (heading_word && ends_with_page(l) && l.chars().count() < 90)
+        })
+        .count();
+    let index = lines
+        .iter()
+        .filter(|l| l.contains(", ") && l.chars().count() < 70 && l.trim_end_matches(|c: char| c.is_ascii_digit() || c == ',' || c == ' ' || c == '-').len() + 2 < l.len() && ends_with_page(l))
+        .count();
+    let admin = lines.iter().filter(|l| { let low = l.to_lowercase(); ADMIN.iter().any(|k| low.contains(k)) }).count();
+    let nf = n as f32;
+    toc as f32 / nf >= 0.3 || index as f32 / nf >= 0.45 || admin as f32 / nf >= 0.15
+}
+
+/// Chooses which sections to send to the model. Boilerplate sections are dropped; if what is left
+/// exceeds the budget, sections are taken at even intervals across the whole document, so a long
+/// book contributes material from every part instead of only its first chapters.
+/// Returns the chosen sections and whether the document had to be sampled.
+fn select_chunks(text: &str, max_chunks: usize) -> (Vec<String>, bool) {
+    let all = split_chunks(text, CHUNK_CHARS);
+    let useful: Vec<String> = all.iter().filter(|c| !is_boilerplate(c)).cloned().collect();
+    let pool = if useful.is_empty() { all } else { useful };
+    if pool.len() <= max_chunks {
+        return (pool, false);
+    }
+    let len = pool.len();
+    let picked = (0..max_chunks).map(|i| pool[(i * 2 + 1) * len / (max_chunks * 2)].clone()).collect();
+    (picked, true)
+}
+
 fn chunk_prompt(chunk: &str, past: Option<&str>) -> String {
     let past_hint = past
         .map(|p| {
@@ -297,6 +362,10 @@ support one, use \"\" for both.\n\
 6. Group cards under topics. Use the material's own headings when it has them (lines starting with \"#\" are headings); keep \
 topic titles under 60 characters. Keep topics and cards in the order of the material.\n\
 7. Plain text only: no markdown, no HTML.\n\
+8. Skip administrative and front or back matter: course information, grading or assessment breakdowns, credit units, \
+schedules, attendance rules, copyright and publication details, tables of contents, indexes, acknowledgements, reference \
+lists and instructions on how to use the document. Write no cards about them. If the section holds nothing else, return \
+{{\"topics\": []}}.\n\
 At most {CARDS_PER_CHUNK} cards.\n\
 Return JSON: {{\"topics\": [{{\"title\": str, \"cards\": [{{\"question\": str, \"answer\": str, \"hints\": [str, str], \
 \"deeper_question\": str, \"deeper_answer\": str}}]}}]}}"
@@ -312,10 +381,11 @@ fn norm_key(s: &str) -> String {
 /// wording under different topics ("What was the outcome?" in each case study) is kept; topic titles that differ only by
 /// case or punctuation are merged under the first spelling.
 fn build_cards(sets: Vec<RawSet>, fallback_topic: &str, max_cards: usize) -> Vec<NewCard> {
-    let mut out: Vec<NewCard> = Vec::new();
+    let n_sets = sets.len().max(1);
+    let mut all: Vec<(usize, NewCard)> = Vec::new();
     let mut seen_q: HashSet<String> = HashSet::new();
     let mut topics: HashMap<String, String> = HashMap::new();
-    for set in sets {
+    for (si, set) in sets.into_iter().enumerate() {
         for t in set.topics {
             let mut title = clean_text(&t.title, 80);
             if title.is_empty() {
@@ -338,14 +408,36 @@ fn build_cards(sets: Vec<RawSet>, fallback_topic: &str, max_cards: usize) -> Vec
                 let dq = clean_text(&c.deeper_question, 400);
                 let da = clean_text(&c.deeper_answer, 800);
                 let (dq, da) = if dq.is_empty() || da.is_empty() { (String::new(), String::new()) } else { (dq, da) };
-                out.push(NewCard { topic: topic.clone(), question, answer, hints, deeper_question: dq, deeper_answer: da });
-                if out.len() >= max_cards {
-                    return out;
-                }
+                all.push((si, NewCard { topic: topic.clone(), question, answer, hints, deeper_question: dq, deeper_answer: da }));
             }
         }
     }
-    out
+    if all.len() <= max_cards {
+        return all.into_iter().map(|(_, c)| c).collect();
+    }
+    // Over the cap: every section gets an equal share first (so the end of a long document is not
+    // cut off), then any spare room is filled in document order.
+    let quota = max_cards.div_ceil(n_sets);
+    let mut taken_per_set = vec![0usize; n_sets];
+    let mut keep = vec![false; all.len()];
+    let mut kept = 0;
+    for (i, (si, _)) in all.iter().enumerate() {
+        if taken_per_set[*si] < quota && kept < max_cards {
+            taken_per_set[*si] += 1;
+            keep[i] = true;
+            kept += 1;
+        }
+    }
+    for k in keep.iter_mut() {
+        if kept >= max_cards {
+            break;
+        }
+        if !*k {
+            *k = true;
+            kept += 1;
+        }
+    }
+    all.into_iter().zip(keep).filter_map(|((_, c), k)| k.then_some(c)).collect()
 }
 
 /// Gemini `responseSchema` for one chunk: topics -> cards. Mirrors `RawSet`.
@@ -421,15 +513,14 @@ async fn run(st: &AppState, doc: &JobDoc, started: Instant) -> Result<(), Pipeli
     }
     let mut note: Option<String> = None;
     let total_chars = text.chars().count();
-    let source = if total_chars > lim.source_chars {
+    let max_chunks = lim.source_chars.div_ceil(CHUNK_CHARS);
+    let (chunks, sampled) = select_chunks(&text, max_chunks);
+    if sampled {
         note = Some(format!(
-            "Note: your document is long, so only the first {} of {total_chars} characters were used.",
-            lim.source_chars
+            "Note: your document is long ({total_chars} characters), so this set samples {} sections spread across all of it, skipping contents and admin pages.",
+            chunks.len()
         ));
-        truncate_chars(&text, lim.source_chars)
-    } else {
-        text
-    };
+    }
 
     let past = match &doc.past_questions_key {
         Some(k) => match text_from_file(st, k, "past").await {
@@ -448,7 +539,6 @@ async fn run(st: &AppState, doc: &JobDoc, started: Instant) -> Result<(), Pipeli
     };
 
     // ---- 2. cards, chunk by chunk (a few at a time, results kept in document order)
-    let chunks = split_chunks(&source, CHUNK_CHARS);
     let n = chunks.len().max(1);
     progress(st, doc, "generating", 20, Some(&format!("Writing questions (0/{n})…"))).await;
     // Owned inputs per future (no borrowed closure arguments): keeps the future provably `Send`.
@@ -579,6 +669,48 @@ mod tests {
             for (i, l) in c.lines().enumerate() {
                 if i == 0 { assert!(l.starts_with("Q:"), "chunk must start at a question: {l}"); }
             }
+        }
+    }
+
+    #[test]
+    fn boilerplate_is_detected_and_real_content_is_not() {
+        let toc: String = (1..=20).map(|i| format!("Chapter {i} Something about topic {i} ........ {}\n", i * 10)).collect();
+        assert!(is_boilerplate(&toc));
+        let toc2: String = (1..=20).map(|i| format!("Chapter {i}: Topic {i}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\n")).collect();
+        assert!(is_boilerplate(&toc2));
+        let copyright = "Copyright 2015\nAll rights reserved\nISBN 123\nPrinted in the USA\nLibrary of Congress data\nacknowledgements\nabout the author\nx\ny\n";
+        assert!(is_boilerplate(copyright));
+        let admin: String = ["Course code: CYB406", "Credit units: 3", "Grading: exam 70% of the total", "Attendance is compulsory", "Office hours: Monday", "Lecturer: Dr X", "Prerequisite: CYB301", "Continuous assessment 30%", "Intro text one", "Intro text two"].join("\n");
+        assert!(is_boilerplate(&admin));
+        let prose: String = (0..30).map(|i| format!("A patent grants exclusive rights number {i} to its owner for a limited time.\n")).collect();
+        assert!(!is_boilerplate(&prose));
+        assert!(!is_boilerplate("short"));
+    }
+
+    #[test]
+    fn long_documents_are_sampled_across_the_whole_text() {
+        let toc: String = (1..=30).map(|i| format!("Chapter {i} Topic ........ {i}\n")).collect();
+        let body: String = (0..40).map(|c| (0..60).map(|l| format!("SECTION{c:02} line {l} with several words of real study content\n")).collect::<String>()).collect();
+        let (picked, sampled) = select_chunks(&format!("{toc}{body}"), 7);
+        assert!(sampled);
+        assert_eq!(picked.len(), 7);
+        assert!(picked.iter().all(|c| !c.contains("........")), "contents page skipped");
+        let first = picked.first().unwrap();
+        let last = picked.last().unwrap();
+        assert!(last.contains("SECTION3") || last.contains("SECTION2"), "later parts of the document are represented");
+        assert!(first.contains("SECTION0"), "and the start too");
+        let (all, sampled) = select_chunks(&"short note text\n".repeat(20), 7);
+        assert!(!sampled);
+        assert_eq!(all.len(), 1);
+    }
+
+    #[test]
+    fn card_cap_is_shared_fairly_between_sections() {
+        let sets: Vec<RawSet> = (0..5).map(|s| set(&format!("T{s}"), (0..10).map(|i| card(&format!("s{s} q{i}"), "a")).collect())).collect();
+        let cards = build_cards(sets, "f", 20);
+        assert_eq!(cards.len(), 20);
+        for s in 0..5 {
+            assert_eq!(cards.iter().filter(|c| c.question.starts_with(&format!("s{s} "))).count(), 4);
         }
     }
 
