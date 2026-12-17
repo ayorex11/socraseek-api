@@ -6,6 +6,11 @@ use anyhow::Result;
 use apalis::prelude::*;
 use apalis_redis::RedisStorage;
 
+/// How often each worker asks Redis for new jobs. Every poll is a network round trip to hosted Redis,
+/// so polling each second burned gigabytes of outbound traffic a month for no benefit; a job starting
+/// up to five seconds later is invisible next to a generation that takes tens of seconds.
+const QUEUE_POLL: Duration = Duration::from_secs(5);
+
 use crate::state::AppState;
 
 use super::{document_job::process_document, email_job::send_email, reaper};
@@ -45,13 +50,13 @@ pub async fn run(st: AppState) -> Result<()> {
 
 async fn run_once(st: &AppState) -> Result<()> {
     let docs_worker = WorkerBuilder::new("socraseek-documents")
-        .backend(RedisStorage::clone(&st.queues.documents).poll_with_interval(Duration::from_secs(1)))
+        .backend(RedisStorage::clone(&st.queues.documents).poll_with_interval(QUEUE_POLL))
         .concurrency(st.cfg.worker_concurrency)
         .data(st.clone())
         .build(process_document);
 
     let mail_worker = WorkerBuilder::new("socraseek-emails")
-        .backend(RedisStorage::clone(&st.queues.emails).poll_with_interval(Duration::from_secs(1)))
+        .backend(RedisStorage::clone(&st.queues.emails).poll_with_interval(QUEUE_POLL))
         .concurrency(2)
         .data(st.clone())
         .build(send_email);
