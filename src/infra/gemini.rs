@@ -82,6 +82,12 @@ impl Gemini {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            if finish == "MAX_TOKENS" {
+                // The reply hit the output limit, so it is cut off even if it happens to parse.
+                tracing::warn!(attempt, "model output truncated (MAX_TOKENS); retrying");
+                last = "model output was truncated (MAX_TOKENS)".to_string();
+                continue;
+            }
             let text = extract_text(&v)?;
             let cleaned = strip_code_fence(&text);
             match serde_json::from_str::<T>(cleaned) {

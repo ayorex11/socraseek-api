@@ -309,3 +309,9 @@ pub struct AiGradeResp {
     #[serde(default)]
     pub remaining_today: i64,
 }
+
+#[derive(Debug, serde::Serialize)]
+pub struct AiQuotaResp {
+    pub limit: i64,
+    pub remaining: i64,
+}

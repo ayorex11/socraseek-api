@@ -12,6 +12,10 @@ pub async fn summary(State(st): State<AppState>, user: AuthUser) -> AppResult<Js
     Ok(Json(service::summary(&st, &user).await?))
 }
 
+pub async fn ai_quota(State(st): State<AppState>, user: AuthUser) -> AppResult<Json<AiQuotaResp>> {
+    Ok(Json(service::ai_quota(&st, &user).await?))
+}
+
 pub async fn cards(State(st): State<AppState>, user: AuthUser, Path(doc_id): Path<Uuid>) -> AppResult<Json<CardsResp>> {
     Ok(Json(service::cards(&st, &user, doc_id).await?))
 }

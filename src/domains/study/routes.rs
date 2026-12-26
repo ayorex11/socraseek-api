@@ -20,6 +20,7 @@ pub fn router(st: &AppState) -> Router<AppState> {
     };
     Router::new()
         .route("/summary", get(h::summary))
+        .route("/ai-quota", get(h::ai_quota))
         .route("/{doc_id}/cards", get(h::cards))
         .route("/{doc_id}/reviews", post(h::review).route_layer(limit("review_min", 120, 60)))
         .route("/{doc_id}/attempts", get(h::attempts))

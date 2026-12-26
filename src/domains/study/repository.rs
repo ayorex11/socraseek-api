@@ -124,8 +124,8 @@ pub async fn summary<'e>(ex: impl PgExecutor<'e>, user_id: Uuid) -> sqlx::Result
     .await
 }
 
-pub async fn card_for_probe<'e>(ex: impl PgExecutor<'e>, doc_id: Uuid, card_id: i64) -> sqlx::Result<Option<(String, String)>> {
-    sqlx::query_as("SELECT question, answer FROM cards WHERE document_id = $1 AND id = $2")
+pub async fn card_for_probe<'e>(ex: impl PgExecutor<'e>, doc_id: Uuid, card_id: i64) -> sqlx::Result<Option<(String, String, Option<String>)>> {
+    sqlx::query_as("SELECT question, answer, source FROM cards WHERE document_id = $1 AND id = $2")
         .bind(doc_id)
         .bind(card_id)
         .fetch_optional(ex)
@@ -139,6 +139,8 @@ pub struct NewCard {
     pub hints: Vec<String>,
     pub deeper_question: String,
     pub deeper_answer: String,
+    /// Verbatim excerpt of the material that supports the answer (None for older cards).
+    pub source: Option<String>,
 }
 
 /// Replaces any existing cards (worker retries cannot create duplicates).
@@ -149,8 +151,8 @@ pub async fn replace_cards(conn: &mut PgConnection, doc_id: Uuid, cards: &[NewCa
         .await?;
     for (i, c) in cards.iter().enumerate() {
         sqlx::query(
-            "INSERT INTO cards (document_id, position, topic, question, answer, hints, deeper_question, deeper_answer) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+            "INSERT INTO cards (document_id, position, topic, question, answer, hints, deeper_question, deeper_answer, source) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
         )
         .bind(doc_id)
         .bind(i as i32)
@@ -160,6 +162,7 @@ pub async fn replace_cards(conn: &mut PgConnection, doc_id: Uuid, cards: &[NewCa
         .bind(serde_json::json!(c.hints))
         .bind(&c.deeper_question)
         .bind(&c.deeper_answer)
+        .bind(&c.source)
         .execute(&mut *conn)
         .await?;
     }
