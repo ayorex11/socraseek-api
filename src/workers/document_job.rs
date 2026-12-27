@@ -355,13 +355,20 @@ the way a good tutor questions a student: one idea at a time.\n\
 Rules:\n\
 1. Cover every testable fact, definition, list, distinction, cause and effect, and example in the material. Never invent \
 anything that is not in the material. If the material is already written as questions and answers (for example \
-\"Q:\" and \"A:\" lines), keep those questions and answers faithfully, fixing only typos, and still add hints.\n\
+\"Q:\" and \"A:\" lines), keep those questions and answers faithfully, fixing typos and any wording that is ungrammatical \
+or unclear (see 2c) without changing the meaning, and still add hints.\n\
 2. Each question stands alone (no \"as mentioned above\"), asks exactly one thing, and prefers why / how / compare / \
 what-if forms over yes-or-no. Do not number questions.\n\
 2b. Each question must be specific: someone who understands the material, and has NOT seen the passage, must be able to \
 give the one intended answer. Name the concept, system or situation being asked about. Never write generic questions \
 such as \"What is the primary function common to all ...?\" whose answer could be many things. Before you output a \
 question, ask yourself whether a knowledgeable student could answer it without the text; if not, rewrite it or drop it.\n\
+2c. Every question must be a complete, grammatical sentence in clear English and must be logically correct. Source text is \
+often badly worded, so do not copy its phrasing when it is clumsy: understand what the author means, then write the question \
+clearly. Check each card before you output it: (a) the question reads naturally and has a clear subject and verb; (b) the \
+answer really answers that question; (c) the pair says what the source says, never the opposite (for example, do not turn \
+\"X is essential for development\" into \"X is an antidote to development\"). If the source is garbled, contradictory or its \
+meaning is unclear, skip that fact instead of guessing. A missing card is better than a wrong or confusing one.\n\
 3. Each answer is short and complete: at most 60 words. When the answer is a list, write EVERY item on its own line \
 starting with \"- \" (including the first item), with at most 8 items and no lead-in sentence unless it is needed.\n\
 4. \"hints\": exactly 2 hints. Each hint is ONE short, complete sentence of fewer than 20 words that nudges the student \
@@ -404,6 +411,21 @@ fn good_hint(hint: &str, answer: &str) -> bool {
     }
     let a = norm_key(answer);
     !(a.chars().count() >= 4 && norm_key(h).contains(&a))
+}
+
+/// A question must read as one: it ends with a question mark, or opens with an instruction word
+/// ("Explain ...", "List ..."). Catches fragments and statements the model sometimes returns.
+fn looks_like_question(q: &str) -> bool {
+    let q = q.trim();
+    if q.ends_with('?') {
+        return q.split_whitespace().count() >= 2;
+    }
+    const OPENERS: [&str; 16] = [
+        "explain", "describe", "define", "list", "state", "name", "compare", "discuss", "outline", "identify", "give",
+        "distinguish", "differentiate", "summarise", "summarize", "contrast",
+    ];
+    let first = q.split_whitespace().next().unwrap_or("").to_lowercase();
+    OPENERS.contains(&first.trim_matches(|c: char| !c.is_alphabetic())) && q.split_whitespace().count() >= 3
 }
 
 /// Questions about the document itself (authorship, funding, reviewers, chapter roadmaps), not its subject.
@@ -452,7 +474,7 @@ fn build_cards(sets: Vec<RawSet>, fallback_topic: &str, max_cards: usize) -> Vec
             for c in &t.cards {
                 let question = clean_text(&c.question, 500);
                 let answer = clean_text(&c.answer, 1200);
-                if is_trivia_question(&question) {
+                if is_trivia_question(&question) || !looks_like_question(&question) {
                     continue;
                 }
                 if question.is_empty() || answer.is_empty() || !seen_q.insert(format!("{}|{}", norm_key(&topic), norm_key(&question))) {
@@ -841,7 +863,7 @@ mod tests {
 
     #[test]
     fn card_cap_is_shared_fairly_between_sections() {
-        let sets: Vec<RawSet> = (0..5).map(|s| set(&format!("T{s}"), (0..10).map(|i| card(&format!("s{s} q{i}"), "a")).collect())).collect();
+        let sets: Vec<RawSet> = (0..5).map(|s| set(&format!("T{s}"), (0..10).map(|i| card(&format!("s{s} q{i}?"), "a")).collect())).collect();
         let cards = build_cards(sets, "f", 20);
         assert_eq!(cards.len(), 20);
         for s in 0..5 {
@@ -862,7 +884,7 @@ mod tests {
         assert!(cards[0].deeper_question.is_empty(), "deeper needs both parts");
         let twice = build_cards(vec![set("Case A", vec![card("What was the outcome?", "A won.")]), set("Case B", vec![card("What was the outcome?", "B won.")])], "f", 10);
         assert_eq!(twice.len(), 2, "same wording under different topics is not a duplicate");
-        let capped = build_cards(vec![set("T", (0..10).map(|i| card(&format!("q{i}"), "a")).collect())], "f", 4);
+        let capped = build_cards(vec![set("T", (0..10).map(|i| card(&format!("Why q{i}?"), "a")).collect())], "f", 4);
         assert_eq!(capped.len(), 4);
     }
 
@@ -932,5 +954,17 @@ mod tests {
         assert_eq!(m.len(), 3, "unknown titles are not added");
         let empty = apply_topic_map(&titles, &[TopicMapRow { from: "Game loop".into(), to: "  ".into() }]);
         assert_eq!(empty["Game loop"], "Game loop", "empty names keep the old title");
+    }
+
+    #[test]
+    fn statements_and_fragments_are_not_questions() {
+        assert!(looks_like_question("Why is a fixed time step used in physics?"));
+        assert!(looks_like_question("Explain the difference between a patent and a copyright."));
+        assert!(looks_like_question("List the four elements of a contract"));
+        assert!(!looks_like_question("A patent gives exclusive rights."));
+        assert!(!looks_like_question("Patents?"));
+        assert!(!looks_like_question("Exclusive rights to an invention"));
+        let cards = build_cards(vec![set("T", vec![card("Patents give exclusive rights.", "x"), card("Why do patents exist?", "To reward invention.")])], "f", 10);
+        assert_eq!(cards.len(), 1);
     }
 }
